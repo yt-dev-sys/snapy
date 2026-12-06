@@ -42,12 +42,10 @@ android {
 
     buildTypes {
         release {
-            optimization {
-                signingConfig = if (System.getenv("KEYSTORE_PATH") != null)
-                    signingConfigs.getByName("release") else signingConfigs.getByName("debug")
-                enable = true
-                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
-            }
+            isMinifyEnabled = false
+            isShrinkResources = false
+            signingConfig = if (System.getenv("KEYSTORE_PATH") != null)
+            signingConfigs.getByName("release") else signingConfigs.getByName("debug")
         }
     }
     compileOptions {
