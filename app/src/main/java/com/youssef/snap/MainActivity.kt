@@ -47,12 +47,14 @@ fun extractYoutubeUrl(text: String?): String? =
 class HomeViewModel : ViewModel() {
     var url by mutableStateOf("")
     var wholePlaylist by mutableStateOf(false)
+    var preview by mutableStateOf<Preview?>(null)
     var info by mutableStateOf<MediaInfo?>(null)
     var quality by mutableStateOf<Int?>(null)
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var retryTick by mutableIntStateOf(0)
     var fetchedKey: String? = null
+    var lastLink: String? = null
 }
 
 class MainActivity : ComponentActivity() {
@@ -131,28 +133,49 @@ fun AppRoot(home: HomeViewModel, incomingUrl: String?, onIncomingConsumed: () ->
         }
     }
 
-    // Auto "get info" whenever the link, playlist switch, login state or retry changes
+    // Instant preview: title, channel and thumbnail in about a second, without yt-dlp
+    LaunchedEffect(link) {
+        home.preview = null
+        if (link == null) return@LaunchedEffect
+        delay(300)
+        home.preview = PreviewFetcher.fetch(link)
+    }
+
+    // Full details (exact qualities, sizes) in the background
     LaunchedEffect(link, home.wholePlaylist, signedIn, home.retryTick) {
         val key = "$link|${home.wholePlaylist}|$signedIn|${home.retryTick}"
         if (home.info != null && home.fetchedKey == key) return@LaunchedEffect
 
         home.info = null
-        home.quality = null
         home.error = null
+        if (home.lastLink != link) {
+            home.lastLink = link
+            // start from the quality used last time, so Download is ready immediately
+            val last = context.getSharedPreferences("snap", Context.MODE_PRIVATE)
+                .getInt("last_quality", Quality.BEST)
+            home.quality = Quality.snap(
+                last,
+                if (home.wholePlaylist) Quality.PLAYLIST_CHOICES else Quality.DEFAULT_HEIGHTS
+            )
+        }
         if (link == null) {
             home.loading = false
             return@LaunchedEffect
         }
         home.loading = true
-        delay(500) // wait for typing/pasting to settle
+        delay(400) // wait for typing/pasting to settle
         if (!Engine.awaitReady()) {
             home.error = "Engine not ready: ${Engine.error ?: "timed out"}"
             home.loading = false
             return@LaunchedEffect
         }
         try {
-            home.info = Downloader.fetchInfo(context, link, home.wholePlaylist)
+            val info = Downloader.fetchInfo(context, link, home.wholePlaylist)
+            home.info = info
             home.fetchedKey = key
+            home.quality = home.quality?.let {
+                Quality.snap(it, if (info.isPlaylist) Quality.PLAYLIST_CHOICES else info.heights)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

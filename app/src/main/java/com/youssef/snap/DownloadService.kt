@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -33,9 +34,8 @@ class DownloadService : Service() {
         val title: String,
         val isPlaylist: Boolean,
         val quality: Int,
-        val thumbUrl: String,
         val durationSeconds: Long,
-        val estBytes: Long
+        val infoPath: String
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -98,37 +98,22 @@ class DownloadService : Service() {
         )
 
         val url = intent?.getStringExtra(EXTRA_URL)
-        if (url == null) {
+        val taskId = intent?.getLongExtra(EXTRA_TASK_ID, 0L) ?: 0L
+        if (url == null || taskId == 0L) {
             pump()
             return START_NOT_STICKY
         }
 
         val task = Task(
-            id = nextId(),
+            id = taskId,
             url = url,
             title = intent?.getStringExtra(EXTRA_TITLE) ?: url,
             isPlaylist = intent?.getBooleanExtra(EXTRA_PLAYLIST, false) ?: false,
             quality = intent?.getIntExtra(EXTRA_QUALITY, Quality.BEST) ?: Quality.BEST,
-            thumbUrl = intent?.getStringExtra(EXTRA_THUMB) ?: "",
             durationSeconds = intent?.getLongExtra(EXTRA_DURATION, 0L) ?: 0L,
-            estBytes = intent?.getLongExtra(EXTRA_SIZE, 0L) ?: 0L
+            infoPath = intent?.getStringExtra(EXTRA_INFO) ?: ""
         )
-
-        HistoryStore.add(
-            DownloadItem(
-                id = task.id,
-                title = task.title,
-                url = task.url,
-                isPlaylist = task.isPlaylist,
-                quality = task.quality,
-                state = DlState.QUEUED,
-                startedAt = task.id,
-                thumbUrl = task.thumbUrl,
-                durationSeconds = task.durationSeconds,
-                sizeBytes = task.estBytes
-            )
-        )
-        synchronized(lock) { waiting.addLast(task) }
+        synchronized(lock) { waiting.addLast(task) }   // the history card was already added by start()
         pump()
         return START_NOT_STICKY
     }
@@ -233,6 +218,26 @@ class DownloadService : Service() {
 
     // ---------------------------------------------------------------- one download
 
+    private fun mediaFiles(root: File): List<File> =
+        root.walkTopDown()
+            .filter { it.isFile && it.extension.lowercase() in MEDIA_EXT && !TEMP_FORMAT.containsMatchIn(it.name) }
+            .toList()
+
+    private fun readDurationSeconds(files: List<File>): Long {
+        var total = 0L
+        files.forEach { f ->
+            try {
+                val r = MediaMetadataRetriever()
+                r.setDataSource(f.absolutePath)
+                total += (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000
+                r.release()
+            } catch (e: Exception) {
+                // unreadable: skip
+            }
+        }
+        return total
+    }
+
     private fun launchTask(task: Task) {
         scope.launch {
             HistoryStore.update(task.id) { cur -> cur.copy(state = DlState.RUNNING, detail = "") }
@@ -243,30 +248,44 @@ class DownloadService : Service() {
             outDir.mkdirs()
 
             var error: String? = null
-            try {
-                Downloader.download(
-                    applicationContext, task.url, task.isPlaylist, task.quality, outDir, processId(task.id)
-                ) { p, eta, line ->
-                    val hasProgress = p >= 0f
-                    val speed = SPEED_REGEX.find(line)?.groupValues?.get(1)
-                    val itemText = ITEM_REGEX.find(line)?.let { m ->
-                        tr(
-                            "Item ${m.groupValues[1]} of ${m.groupValues[2]}",
-                            "العنصر ${m.groupValues[1]} من ${m.groupValues[2]}"
-                        )
-                    }
-                    HistoryStore.update(task.id) { cur ->
-                        cur.copy(
-                            progress = if (hasProgress) (p / 100f).coerceIn(0f, 1f) else cur.progress,
-                            etaSeconds = if (hasProgress) eta else cur.etaSeconds,
-                            speed = speed ?: cur.speed,
-                            detail = itemText ?: cur.detail
-                        )
-                    }
-                    refreshNotification(false)
+
+            if (!Engine.ready) {
+                HistoryStore.update(task.id) { cur ->
+                    cur.copy(detail = tr("Warming up the downloader...", "جارٍ تجهيز المحمّل..."))
                 }
-            } catch (e: Exception) {
-                error = e.message
+                Engine.awaitReady()
+                HistoryStore.update(task.id) { cur -> cur.copy(detail = "") }
+            }
+
+            if (!Engine.ready) {
+                error = Engine.error ?: "The downloader did not start"
+            } else {
+                try {
+                    Downloader.download(
+                        applicationContext, task.url, task.isPlaylist, task.quality, outDir,
+                        processId(task.id), task.infoPath, { cancelled.contains(task.id) }
+                    ) { p, eta, line ->
+                        val hasProgress = p >= 0f
+                        val speed = SPEED_REGEX.find(line)?.groupValues?.get(1)
+                        val itemText = ITEM_REGEX.find(line)?.let { m ->
+                            tr(
+                                "Item ${m.groupValues[1]} of ${m.groupValues[2]}",
+                                "العنصر ${m.groupValues[1]} من ${m.groupValues[2]}"
+                            )
+                        }
+                        HistoryStore.update(task.id) { cur ->
+                            cur.copy(
+                                progress = if (hasProgress) (p / 100f).coerceIn(0f, 1f) else cur.progress,
+                                etaSeconds = if (hasProgress) eta else cur.etaSeconds,
+                                speed = speed ?: cur.speed,
+                                detail = itemText ?: cur.detail
+                            )
+                        }
+                        refreshNotification(false)
+                    }
+                } catch (e: Exception) {
+                    error = e.message
+                }
             }
 
             val wasCancelled = cancelled.remove(task.id)
@@ -287,6 +306,13 @@ class DownloadService : Service() {
                 HistoryStore.update(task.id) { cur ->
                     cur.copy(detail = tr("Saving...", "جارٍ الحفظ..."), speed = "", etaSeconds = -1)
                 }
+
+                // Fill in details that were unknown when the download started
+                val files = mediaFiles(outDir)
+                val measuredDuration = if (task.durationSeconds == 0L) readDurationSeconds(files) else 0L
+                val fileTitle = if (!task.isPlaylist && task.title == task.url)
+                    files.firstOrNull()?.nameWithoutExtension else null
+
                 val treeUri = UserPrefs.downloadTreeUri
                 val result = try {
                     MediaExport.exportAll(applicationContext, outDir, treeUri)
@@ -305,10 +331,13 @@ class DownloadService : Service() {
                     HistoryStore.update(task.id, persist = true) { cur ->
                         cur.copy(
                             state = DlState.DONE,
+                            title = fileTitle ?: cur.title,
                             progress = 1f,
                             finishedAt = finishedAt,
                             savedCount = saved,
                             sizeBytes = result.second,
+                            durationSeconds = if (cur.durationSeconds == 0L && measuredDuration > 0)
+                                measuredDuration else cur.durationSeconds,
                             speed = "",
                             etaSeconds = -1,
                             detail = detail
@@ -430,16 +459,18 @@ class DownloadService : Service() {
         private const val NOTIF_ID = 1
         const val ACTION_CANCEL = "com.youssef.snap.CANCEL"
         private const val EXTRA_ID = "id"
+        private const val EXTRA_TASK_ID = "task_id"
         private const val EXTRA_URL = "url"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_PLAYLIST = "playlist"
         private const val EXTRA_QUALITY = "quality"
-        private const val EXTRA_THUMB = "thumb"
         private const val EXTRA_DURATION = "duration"
-        private const val EXTRA_SIZE = "size"
+        private const val EXTRA_INFO = "info"
 
         private val SPEED_REGEX = Regex("at\\s+(\\S+/s)")
         private val ITEM_REGEX = Regex("Downloading (?:item|video) (\\d+) of (\\d+)")
+        private val MEDIA_EXT = setOf("mp4", "m4v", "webm", "mkv", "mp3", "m4a", "opus", "ogg")
+        private val TEMP_FORMAT = Regex("\\.f\\d+\\.")
 
         @Volatile private var instance: DownloadService? = null
         private val idLock = Any()
@@ -458,45 +489,76 @@ class DownloadService : Service() {
             instance?.pump()
         }
 
-        /** Add a download built from freshly fetched video info. */
-        fun start(context: Context, url: String, info: MediaInfo, quality: Int) {
-            startRaw(
-                context, url, info.title, info.isPlaylist, quality,
-                info.thumbUrl, info.durationSeconds, info.estimateBytes(quality)
-            )
-        }
-
-        /** Add the same download again from a history entry (Retry). */
-        fun restart(context: Context, item: DownloadItem) {
-            startRaw(
-                context, item.url, item.title, item.isPlaylist, item.quality,
-                item.thumbUrl, item.durationSeconds, item.sizeBytes
-            )
-        }
-
-        private fun startRaw(
+        /**
+         * Adds a download. The card appears in the Downloads tab immediately; info may be null
+         * if the user did not wait for the full details.
+         */
+        fun start(
             context: Context,
             url: String,
-            title: String,
-            isPlaylist: Boolean,
             quality: Int,
+            isPlaylist: Boolean,
+            title: String,
+            thumbUrl: String,
+            info: MediaInfo?
+        ): Long = enqueue(
+            context, url, quality, isPlaylist, title, thumbUrl,
+            info?.durationSeconds ?: 0L, info?.estimateBytes(quality) ?: 0L, info?.infoPath ?: ""
+        )
+
+        /** Add the same download again from a history entry (Retry). */
+        fun restart(context: Context, item: DownloadItem): Long = enqueue(
+            context, item.url, item.quality, item.isPlaylist, item.title, item.thumbUrl,
+            item.durationSeconds, item.sizeBytes, ""
+        )
+
+        private fun enqueue(
+            context: Context,
+            url: String,
+            quality: Int,
+            isPlaylist: Boolean,
+            title: String,
             thumbUrl: String,
             durationSeconds: Long,
-            estBytes: Long
-        ) {
+            estBytes: Long,
+            infoPath: String
+        ): Long {
+            val id = nextId()
+            HistoryStore.add(
+                DownloadItem(
+                    id = id,
+                    title = title,
+                    url = url,
+                    isPlaylist = isPlaylist,
+                    quality = quality,
+                    state = DlState.QUEUED,
+                    startedAt = id,
+                    thumbUrl = thumbUrl,
+                    durationSeconds = durationSeconds,
+                    sizeBytes = estBytes
+                )
+            )
             try {
                 val intent = Intent(context, DownloadService::class.java)
+                    .putExtra(EXTRA_TASK_ID, id)
                     .putExtra(EXTRA_URL, url)
                     .putExtra(EXTRA_TITLE, title)
                     .putExtra(EXTRA_PLAYLIST, isPlaylist)
                     .putExtra(EXTRA_QUALITY, quality)
-                    .putExtra(EXTRA_THUMB, thumbUrl)
                     .putExtra(EXTRA_DURATION, durationSeconds)
-                    .putExtra(EXTRA_SIZE, estBytes)
+                    .putExtra(EXTRA_INFO, infoPath)
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
-                // could not start the service
+                val now = System.currentTimeMillis()
+                HistoryStore.update(id, persist = true) { cur ->
+                    cur.copy(
+                        state = DlState.FAILED,
+                        finishedAt = now,
+                        detail = (e.message ?: "Could not start the download service").take(200)
+                    )
+                }
             }
+            return id
         }
 
         /** Cancel one download by its history id, or all of them when id < 0. */

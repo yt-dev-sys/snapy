@@ -16,10 +16,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 
 class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,42 +43,40 @@ fun ShareSheet(url: String?, onClose: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("snap", Context.MODE_PRIVATE) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    var info by remember { mutableStateOf<MediaInfo?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var loadingText by remember { mutableStateOf(tr("Starting engine...", "جارٍ تشغيل المحرك...")) }
-    var selected by remember { mutableStateOf<Int?>(null) }
-
     val isPlaylistUrl = url?.contains("/playlist?") == true
 
+    var preview by remember { mutableStateOf<Preview?>(null) }
+    var info by remember { mutableStateOf<MediaInfo?>(null) }
+    var loading by remember { mutableStateOf(url != null) }
+    var infoFailed by remember { mutableStateOf(false) }
+    var selected by remember {
+        val last = prefs.getInt("last_quality", Quality.BEST)
+        mutableStateOf(
+            Quality.snap(last, if (isPlaylistUrl) Quality.PLAYLIST_CHOICES else Quality.DEFAULT_HEIGHTS)
+        )
+    }
+
+    // Instant preview
     LaunchedEffect(url) {
-        if (url == null) {
-            error = tr(
-                "No link found in what was shared.",
-                "لم يتم العثور على رابط فيما تمت مشاركته."
-            )
+        if (url != null) preview = PreviewFetcher.fetch(url)
+    }
+
+    // Exact qualities in the background
+    LaunchedEffect(url) {
+        if (url == null) return@LaunchedEffect
+        if (!Engine.awaitReady()) {
+            infoFailed = true
+            loading = false
             return@LaunchedEffect
         }
-        var waited = 0
-        while (!Engine.ready && Engine.error == null && waited < 60_000) {
-            delay(250)
-            waited += 250
-        }
-        if (!Engine.ready) {
-            error = "Engine not ready: ${Engine.error ?: "timed out"}"
-            return@LaunchedEffect
-        }
-        loadingText = tr("Getting video info...", "جارٍ جلب معلومات الفيديو...")
         try {
             val i = Downloader.fetchInfo(context, url, isPlaylistUrl)
-            val heights = if (i.isPlaylist) Quality.PLAYLIST_CHOICES else i.heights
-            val last = prefs.getInt("last_quality", Quality.BEST)
-            val valid = last == Quality.BEST || last == Quality.AUDIO || last in heights
-            selected = if (valid) last else Quality.BEST
             info = i
+            selected = Quality.snap(selected, if (i.isPlaylist) Quality.PLAYLIST_CHOICES else i.heights)
         } catch (e: Exception) {
-            error = e.message ?: "Could not read this link"
+            infoFailed = true
         }
+        loading = false
     }
 
     ModalBottomSheet(onDismissRequest = onClose, sheetState = sheetState) {
@@ -89,91 +85,104 @@ fun ShareSheet(url: String?, onClose: () -> Unit) {
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            val i = info
-            when {
-                error != null -> {
-                    Text(
-                        tr("Can't download this", "تعذّر التنزيل"),
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                    Text(error!!, style = MaterialTheme.typography.bodyMedium)
-                    Spacer(Modifier.height(8.dp))
-                    Button(onClick = onClose, modifier = Modifier.fillMaxWidth()) {
-                        Text(tr("Close", "إغلاق"))
-                    }
+            if (url == null) {
+                Text(
+                    tr("Can't download this", "تعذّر التنزيل"),
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Text(
+                    tr(
+                        "No link found in what was shared.",
+                        "لم يتم العثور على رابط فيما تمت مشاركته."
+                    ),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Button(onClick = onClose, modifier = Modifier.fillMaxWidth()) {
+                    Text(tr("Close", "إغلاق"))
                 }
+            } else {
+                val title = info?.title ?: preview?.title
+                val thumbUrl = info?.thumbUrl?.takeIf { it.isNotEmpty() } ?: preview?.thumbUrl ?: ""
+                val subtitle = when {
+                    info != null && info!!.isPlaylist ->
+                        tr("Playlist, ${info!!.count} videos", "قائمة تشغيل، ${info!!.count} فيديو")
+                    else -> preview?.channel.orEmpty()
+                }
+                PreviewRow(thumbUrl = thumbUrl, title = title, subtitle = subtitle)
 
-                i == null -> {
+                if (loading) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        CircularProgressIndicator()
-                        Text(loadingText)
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 3.dp)
+                        Text(loadingStageText(), style = MaterialTheme.typography.bodySmall)
                     }
-                }
-
-                else -> {
+                } else if (infoFailed) {
                     Text(
-                        i.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        tr(
+                            "Couldn't load the exact details, but you can still download.",
+                            "تعذّر تحميل التفاصيل الدقيقة، لكن يمكنك التنزيل."
+                        ),
+                        style = MaterialTheme.typography.bodySmall
                     )
-                    if (i.isPlaylist) {
-                        Text(
-                            tr("Playlist, ${i.count} videos", "قائمة تشغيل، ${i.count} فيديو"),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-
-                    val heights = if (i.isPlaylist) Quality.PLAYLIST_CHOICES else i.heights
-
-                    Column(
-                        modifier = Modifier
-                            .heightIn(max = 380.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        Text(
-                            tr("Music", "موسيقى"),
-                            style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
-                        OptionRow("MP3", selected == Quality.AUDIO) { selected = Quality.AUDIO }
-
-                        Text(
-                            tr("Video", "فيديو"),
-                            style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.padding(top = 12.dp)
-                        )
-                        OptionRow(
-                            tr("Best available", "أفضل جودة متاحة"),
-                            selected == Quality.BEST
-                        ) { selected = Quality.BEST }
-                        heights.forEach { h ->
-                            OptionRow("${h}p", selected == h) { selected = h }
-                        }
-                    }
-
-                    Button(
-                        enabled = selected != null,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            val q = selected ?: return@Button
-                            prefs.edit().putInt("last_quality", q).apply()
-                            DownloadService.start(context.applicationContext, url!!, i, q)
-                            Toast.makeText(
-                                context,
-                                tr("Download started", "بدأ التنزيل"),
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            onClose()
-                        }
-                    ) { Text(tr("Download", "تنزيل")) }
                 }
+
+                val heights = when {
+                    info != null -> if (info!!.isPlaylist) Quality.PLAYLIST_CHOICES else info!!.heights
+                    isPlaylistUrl -> Quality.PLAYLIST_CHOICES
+                    else -> Quality.DEFAULT_HEIGHTS
+                }
+
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 340.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        tr("Music", "موسيقى"),
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    OptionRow("MP3", selected == Quality.AUDIO) { selected = Quality.AUDIO }
+
+                    Text(
+                        tr("Video", "فيديو"),
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(top = 12.dp)
+                    )
+                    OptionRow(
+                        tr("Best available", "أفضل جودة متاحة"),
+                        selected == Quality.BEST
+                    ) { selected = Quality.BEST }
+                    heights.forEach { h ->
+                        OptionRow("${h}p", selected == h) { selected = h }
+                    }
+                }
+
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        prefs.edit().putInt("last_quality", selected).apply()
+                        DownloadService.start(
+                            context = context.applicationContext,
+                            url = url,
+                            quality = selected,
+                            isPlaylist = info?.isPlaylist ?: isPlaylistUrl,
+                            title = title ?: url,
+                            thumbUrl = thumbUrl,
+                            info = info
+                        )
+                        Toast.makeText(
+                            context,
+                            tr("Download started", "بدأ التنزيل"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        onClose()
+                    }
+                ) { Text(tr("Download", "تنزيل")) }
             }
         }
     }
