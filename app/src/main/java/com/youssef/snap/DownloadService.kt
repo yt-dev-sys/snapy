@@ -393,7 +393,7 @@ class DownloadService : Service() {
             this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
         val builder = NotificationCompat.Builder(this, if (showProgress) CH_PROGRESS else CH_QUIET)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(R.drawable.ic_stat_snap)
             .setContentIntent(openIntent)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
@@ -437,10 +437,7 @@ class DownloadService : Service() {
                 this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
             )
             val n = NotificationCompat.Builder(this, CH_DONE)
-                .setSmallIcon(
-                    if (success) android.R.drawable.stat_sys_download_done
-                    else android.R.drawable.stat_notify_error
-                )
+                .setSmallIcon(R.drawable.ic_stat_snap)
                 .setContentTitle(task.title.take(60))
                 .setContentText(text.take(100))
                 .setContentIntent(openIntent)
