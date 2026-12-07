@@ -122,7 +122,9 @@ fun AppRoot(home: HomeViewModel, incomingUrl: String?, onIncomingConsumed: () ->
     val link = remember(home.url) { extractYoutubeUrl(home.url) }
 
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    LaunchedEffect(Unit) { Updater.onAppStart(context) }
 
+    UpdateDialog()
     // Link arrived from the clipboard
     LaunchedEffect(incomingUrl) {
         incomingUrl?.let {

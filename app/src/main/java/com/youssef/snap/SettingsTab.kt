@@ -25,6 +25,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 private enum class Page {
     ROOT,
@@ -282,6 +283,11 @@ private fun LanguagePage(onOpen: (Page) -> Unit) {
 
 @Composable
 private fun AboutPage() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val state = Updater.state
+    val busy = state is UpdateState.Checking || state is UpdateState.Downloading
+
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -293,10 +299,76 @@ private fun AboutPage() {
         )
         Text(APP_VERSION, style = MaterialTheme.typography.bodyLarge)
     }
+
     Button(
-        onClick = { /* nothing yet */ },
+        enabled = !busy,
+        onClick = { scope.launch { Updater.check(context, auto = false) } },
         modifier = Modifier.fillMaxWidth()
     ) { Text(tr("Check for updates", "التحقق من التحديثات")) }
+
+    when (state) {
+        is UpdateState.Idle -> {}
+        is UpdateState.Checking -> Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 3.dp)
+            Text(tr("Checking for updates...", "جارٍ التحقق من التحديثات..."))
+        }
+        is UpdateState.UpToDate -> Text(
+            tr("You're up to date.", "أنت تستخدم أحدث إصدار."),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+        )
+        is UpdateState.Downloading -> Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                tr("Downloading version ${state.version}...", "جارٍ تنزيل الإصدار ${state.version}...") +
+                        if (state.percent >= 0) " ${state.percent}%" else ""
+            )
+            if (state.percent >= 0) {
+                LinearProgressIndicator(
+                    progress = { state.percent / 100f },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+        is UpdateState.Ready -> Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                tr(
+                    "Version ${state.version} is ready to install.",
+                    "الإصدار ${state.version} جاهز للتثبيت."
+                )
+            )
+            Button(
+                onClick = {
+                    if (!Updater.install(context)) {
+                        Toast.makeText(
+                            context,
+                            tr(
+                                "Allow installs from Snap, then tap Install again.",
+                                "اسمح بالتثبيت من Snap ثم اضغط تثبيت مرة أخرى."
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(tr("Install", "تثبيت")) }
+        }
+        is UpdateState.Failed -> Text(
+            state.message,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.bodyMedium
+        )
+    }
 }
 
 // ====================================================================== level 3
