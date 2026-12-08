@@ -286,7 +286,19 @@ private fun AboutPage() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state = Updater.state
-    val busy = state is UpdateState.Checking || state is UpdateState.Downloading
+
+    fun installNow() {
+        if (!Updater.install(context)) {
+            Toast.makeText(
+                context,
+                tr(
+                    "Allow installs from Snap, then tap Install again.",
+                    "اسمح بالتثبيت من Snap ثم اضغط تثبيت مرة أخرى."
+                ),
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 14.dp),
@@ -300,28 +312,35 @@ private fun AboutPage() {
         Text(APP_VERSION, style = MaterialTheme.typography.bodyLarge)
     }
 
-    Button(
-        enabled = !busy,
-        onClick = { scope.launch { Updater.check(context, auto = false) } },
-        modifier = Modifier.fillMaxWidth()
-    ) { Text(tr("Check for updates", "التحقق من التحديثات")) }
-
     when (state) {
-        is UpdateState.Idle -> {}
-        is UpdateState.Checking -> Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 3.dp)
-            Text(tr("Checking for updates...", "جارٍ التحقق من التحديثات..."))
+        // Downloaded and verified: the button installs it
+        is UpdateState.Ready -> {
+            Text(
+                tr("A new version is ready to install.", "إصدار جديد جاهز للتثبيت."),
+                modifier = Modifier.padding(horizontal = 8.dp),
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Button(
+                onClick = { installNow() },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(tr("Install update v${state.version}", "تثبيت التحديث v${state.version}")) }
         }
-        is UpdateState.UpToDate -> Text(
-            tr("You're up to date.", "أنت تستخدم أحدث إصدار."),
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
-        )
+
+        // Found earlier but not downloaded (cancelled or failed)
+        is UpdateState.Available -> {
+            Text(
+                tr("Version ${state.version} is available.", "الإصدار ${state.version} متاح."),
+                modifier = Modifier.padding(horizontal = 8.dp),
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Button(
+                onClick = { scope.launch { Updater.download(context) } },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(tr("Download update v${state.version}", "تنزيل التحديث v${state.version}")) }
+        }
+
         is UpdateState.Downloading -> Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
@@ -336,41 +355,44 @@ private fun AboutPage() {
             } else {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
-        }
-        is UpdateState.Ready -> Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                tr(
-                    "Version ${state.version} is ready to install.",
-                    "الإصدار ${state.version} جاهز للتثبيت."
-                )
-            )
-            Button(
-                onClick = {
-                    if (!Updater.install(context)) {
-                        Toast.makeText(
-                            context,
-                            tr(
-                                "Allow installs from Snap, then tap Install again.",
-                                "اسمح بالتثبيت من Snap ثم اضغط تثبيت مرة أخرى."
-                            ),
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                },
+            OutlinedButton(
+                onClick = { Updater.cancel(context) },
                 modifier = Modifier.fillMaxWidth()
-            ) { Text(tr("Install", "تثبيت")) }
+            ) { Text(tr("Cancel", "إلغاء")) }
         }
-        is UpdateState.Failed -> Text(
-            state.message,
+
+        is UpdateState.Checking -> Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-            style = MaterialTheme.typography.bodyMedium
-        )
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 3.dp)
+            Text(tr("Checking for updates...", "جارٍ التحقق من التحديثات..."))
+        }
+
+        // Nothing known yet: Idle, UpToDate or Failed
+        else -> {
+            Button(
+                onClick = { scope.launch { Updater.check(context, auto = false) } },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(tr("Check for updates", "التحقق من التحديثات")) }
+
+            if (state is UpdateState.UpToDate) {
+                Text(
+                    tr("You're up to date.", "أنت تستخدم أحدث إصدار."),
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                )
+            }
+            if (state is UpdateState.Failed) {
+                Text(
+                    state.message,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+        }
     }
 }
-
 // ====================================================================== level 3
 
 @Composable

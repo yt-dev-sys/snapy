@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -26,6 +27,7 @@ sealed class UpdateState {
     object Idle : UpdateState()
     object Checking : UpdateState()
     object UpToDate : UpdateState()
+    data class Available(val version: String) : UpdateState()                       // found, not downloaded
     data class Downloading(val version: String, val percent: Int) : UpdateState()   // -1 = unknown
     data class Ready(val version: String, val path: String) : UpdateState()
     data class Failed(val message: String) : UpdateState()
@@ -132,7 +134,7 @@ object Updater {
 
     // ---------------------------------------------------------------- entry points
 
-    /** Called when the app starts: resumes a pending update and does the weekly check. */
+    /** Called when the app starts: restores a known update, resumes a download, weekly check. */
     suspend fun onAppStart(context: Context) {
         withContext(Dispatchers.IO) { appStartBlocking(context.applicationContext) }
     }
@@ -140,6 +142,36 @@ object Updater {
     /** Checks GitHub now. auto = true keeps failures silent. */
     suspend fun check(context: Context, auto: Boolean) {
         withContext(Dispatchers.IO) { checkBlocking(context.applicationContext, auto) }
+    }
+
+    /** Downloads an update that was found earlier (after a cancel, or a failed download). */
+    suspend fun download(context: Context) {
+        withContext(Dispatchers.IO) { downloadBlocking(context.applicationContext) }
+    }
+
+    /** Stops the running update download and throws the partial file away. */
+    fun cancel(context: Context) {
+        val current = state as? UpdateState.Downloading ?: return
+        val ctx = context.applicationContext
+        pollJob?.cancel()
+
+        val p = prefs(ctx)
+        val id = p.getLong("upd_id", -1L)
+        val path = p.getString("upd_file", null)
+
+        // remember the choice so the automatic check does not start this version again
+        p.edit().putString("upd_cancelled", current.version).apply()
+        clearPending(ctx)
+        state = UpdateState.Available(current.version)
+
+        scope.launch {
+            try {
+                if (id >= 0) ctx.getSystemService(DownloadManager::class.java).remove(id)
+            } catch (e: Exception) {
+                // already gone
+            }
+            if (path != null) File(path).delete()
+        }
     }
 
     /**
@@ -174,7 +206,16 @@ object Updater {
         if (state !is UpdateState.Idle) return
         cleanup(ctx)
         resumePending(ctx)
-        if (state !is UpdateState.Idle) return
+
+        // an update found earlier stays visible until it is installed
+        if (state is UpdateState.Idle) {
+            val found = prefs(ctx).getString("upd_found", null)
+            if (found != null && isNewer(found, APP_VERSION)) state = UpdateState.Available(found)
+        }
+
+        val current = state
+        if (current is UpdateState.Downloading || current is UpdateState.Ready) return
+
         val last = prefs(ctx).getLong("upd_last_check", 0L)
         if (System.currentTimeMillis() - last >= WEEK_MS) checkBlocking(ctx, auto = true)
     }
@@ -182,27 +223,60 @@ object Updater {
     private fun checkBlocking(ctx: Context, auto: Boolean) {
         val before = state
         if (before is UpdateState.Checking || before is UpdateState.Downloading) return
+        val fallback: UpdateState = if (before is UpdateState.Available) before else UpdateState.Idle
+
         state = UpdateState.Checking
         try {
             val rel = fetchLatest()
-            prefs(ctx).edit().putLong("upd_last_check", System.currentTimeMillis()).apply()
+            val p = prefs(ctx)
+            p.edit().putLong("upd_last_check", System.currentTimeMillis()).apply()
+
             if (rel == null) {
-                state = if (auto) UpdateState.Idle else UpdateState.Failed(
+                state = if (auto) fallback else UpdateState.Failed(
                     tr("The latest release has no APK file.", "الإصدار الأخير لا يحتوي على ملف APK.")
                 )
                 return
             }
             if (!isNewer(rel.version, APP_VERSION)) {
+                p.edit().remove("upd_found").remove("upd_cancelled").apply()
                 state = UpdateState.UpToDate
                 return
             }
+
+            p.edit().putString("upd_found", rel.version).apply()
+
             if (before is UpdateState.Ready && before.version == rel.version) {
                 state = before
                 return
             }
+            if (auto && p.getString("upd_cancelled", null) == rel.version) {
+                state = UpdateState.Available(rel.version)
+                return
+            }
             startDownload(ctx, rel)
         } catch (e: Exception) {
-            state = if (auto) UpdateState.Idle else UpdateState.Failed(friendly(e))
+            state = if (auto) fallback else UpdateState.Failed(friendly(e))
+        }
+    }
+
+    private fun downloadBlocking(ctx: Context) {
+        val before = state
+        if (before !is UpdateState.Available) return
+        state = UpdateState.Checking
+        try {
+            val rel = fetchLatest()
+            if (rel == null || !isNewer(rel.version, APP_VERSION)) {
+                prefs(ctx).edit().remove("upd_found").remove("upd_cancelled").apply()
+                state = UpdateState.UpToDate
+                return
+            }
+            prefs(ctx).edit()
+                .putString("upd_found", rel.version)
+                .remove("upd_cancelled")
+                .apply()
+            startDownload(ctx, rel)
+        } catch (e: Exception) {
+            state = UpdateState.Failed(friendly(e))
         }
     }
 
@@ -254,8 +328,9 @@ object Updater {
     private fun poll(ctx: Context, id: Long, version: String, sha: String, file: File) {
         pollJob?.cancel()
         pollJob = scope.launch {
-            while (true) {
+            while (isActive) {
                 val info = queryDm(ctx, id)
+                if (!isActive) return@launch   // cancelled while we were asking
                 if (info == null) {
                     clearPending(ctx)
                     state = UpdateState.Failed(tr("The download was cancelled.", "تم إلغاء التنزيل."))
@@ -268,9 +343,7 @@ object Updater {
                     }
                     DownloadManager.STATUS_FAILED -> {
                         clearPending(ctx)
-                        state = UpdateState.Failed(
-                            tr("The download failed. Try again.", "فشل التنزيل. حاول مرة أخرى.")
-                        )
+                        state = UpdateState.Available(version)   // can be retried with the button
                         return@launch
                     }
                     else -> {
@@ -286,9 +359,7 @@ object Updater {
     private fun finishDownload(ctx: Context, version: String, sha: String, file: File) {
         if (!file.exists()) {
             clearPending(ctx)
-            state = UpdateState.Failed(
-                tr("The downloaded file is missing. Try again.", "الملف الذي تم تنزيله مفقود. حاول مرة أخرى.")
-            )
+            state = UpdateState.Available(version)
             return
         }
         if (sha.length == 64 && !sha256(file).equals(sha, ignoreCase = true)) {
@@ -299,6 +370,7 @@ object Updater {
             )
             return
         }
+        prefs(ctx).edit().remove("upd_cancelled").apply()
         dialogDismissed = false
         state = UpdateState.Ready(version, file.absolutePath)
     }
@@ -331,11 +403,16 @@ object Updater {
             .apply()
     }
 
-    /** Deletes downloaded APKs that are not newer than the installed version. */
+    /** Deletes downloaded APKs and saved update info that are not newer than the installed version. */
     private fun cleanup(ctx: Context) {
         try {
             updatesDir(ctx).listFiles()?.forEach { f ->
                 if (!isNewer(f.name, APP_VERSION)) f.delete()
+            }
+            val p = prefs(ctx)
+            val found = p.getString("upd_found", null)
+            if (found != null && !isNewer(found, APP_VERSION)) {
+                p.edit().remove("upd_found").remove("upd_cancelled").apply()
             }
         } catch (e: Exception) {
             // ignore
