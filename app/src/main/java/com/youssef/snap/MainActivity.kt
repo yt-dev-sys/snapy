@@ -91,6 +91,10 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) checkClipboard()
     }
+    override fun onStop() {
+        super.onStop()
+        if (!Vault.suppressLock) Vault.lock()
+    }
 
     private fun checkClipboard() {
         try {
@@ -117,6 +121,7 @@ fun AppRoot(home: HomeViewModel, incomingUrl: String?, onIncomingConsumed: () ->
 
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var showLogin by remember { mutableStateOf(false) }
+    var showVault by remember { mutableStateOf(false) }
     var signedIn by remember { mutableStateOf(Cookies.isSignedIn(context)) }
 
     val link = remember(home.url) { extractYoutubeUrl(home.url) }
@@ -233,6 +238,12 @@ fun AppRoot(home: HomeViewModel, incomingUrl: String?, onIncomingConsumed: () ->
         return
     }
 
+
+    if (showVault) {
+        VaultScreen(onClose = { showVault = false })
+        return
+    }
+
     val tabs = listOf(
         TabDef(tr("Download", "تنزيل"), Icons.Default.Add),
         TabDef(tr("Downloads", "التنزيلات"), Icons.AutoMirrored.Filled.List),
@@ -263,6 +274,7 @@ fun AppRoot(home: HomeViewModel, incomingUrl: String?, onIncomingConsumed: () ->
             else -> SettingsTab(
                 signedIn = signedIn,
                 onSignIn = { showLogin = true },
+                onOpenVault = { showVault = true },
                 onSignOut = {
                     Cookies.clear(context)
                     signedIn = false

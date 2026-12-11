@@ -76,6 +76,7 @@ class App : Application() {
         UserPrefs.init(this)
         HistoryStore.init(this)
         AppSettings.init(this)
+        Vault.init(this)
         try {
             APP_VERSION = packageManager.getPackageInfo(packageName, 0).versionName ?: APP_VERSION
         } catch (e: Exception) {

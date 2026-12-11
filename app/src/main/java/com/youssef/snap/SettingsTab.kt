@@ -68,6 +68,7 @@ fun SettingsTab(
     onSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onImport: () -> Unit,
+    onOpenVault: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -126,7 +127,7 @@ fun SettingsTab(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             when (page) {
-                Page.ROOT -> RootPage(signedIn) { page = it }
+                Page.ROOT -> RootPage(signedIn, onOpenVault) { page = it }
                 Page.DOWNLOAD -> DownloadPage(
                     onOpen = { page = it },
                     onPickFolder = { folderLauncher.launch(null) }
@@ -148,7 +149,7 @@ fun SettingsTab(
 // ====================================================================== level 1
 
 @Composable
-private fun RootPage(signedIn: Boolean, onOpen: (Page) -> Unit) {
+private fun RootPage(signedIn: Boolean, onOpenVault: () -> Unit, onOpen: (Page) -> Unit) {
     NavRow(
         tr("Download settings", "إعدادات التنزيل"),
         tr("Path, tasks, mobile data", "المسار، المهام، بيانات الجوال")
@@ -165,6 +166,11 @@ private fun RootPage(signedIn: Boolean, onOpen: (Page) -> Unit) {
         tr("Account", "الحساب"),
         if (signedIn) tr("Signed in", "تم تسجيل الدخول") else tr("Signed out", "غير مسجّل الدخول")
     ) { onOpen(Page.ACCOUNT) }
+
+    NavRow(
+        tr("Vault", "الخزنة"),
+        tr("Hide photos, videos and audio", "إخفاء الصور والفيديو والصوت")
+    ) { onOpenVault() }
 
     NavRow(tr("Language", "اللغة"), UserPrefs.language.label) { onOpen(Page.LANGUAGE) }
 
