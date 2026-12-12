@@ -103,6 +103,7 @@ fun VaultScreen(onClose: () -> Unit) {
 
     Surface(modifier = Modifier.fillMaxSize()) {
         when {
+            Vault.migrating -> MigratingScreen()
             !Vault.hasPin -> PinSetup(onBack = onClose)
             !Vault.unlocked -> PinEntry(onBack = onClose)
             else -> VaultContent(onClose = onClose)
@@ -450,6 +451,8 @@ private fun VaultContent(onClose: () -> Unit) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = tr("Back", "رجوع"))
                 }
                 Text(tr("Vault", "الخزنة"), style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.weight(1f))
+                RestoreAllButton()
             }
 
             TabRow(selectedTabIndex = tab) {

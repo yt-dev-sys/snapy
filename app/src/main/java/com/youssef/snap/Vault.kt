@@ -15,6 +15,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.LruCache
+import android.webkit.MimeTypeMap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +32,7 @@ import java.security.SecureRandom
 import java.util.UUID
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
+import kotlin.concurrent.thread
 import kotlin.math.max
 
 enum class VaultType { PHOTO, VIDEO, AUDIO }
@@ -46,7 +48,10 @@ data class VaultItem(
     val mime: String = ""
 )
 
-/** Hidden files live in the app's private storage, which gallery apps and file managers cannot see. */
+/**
+ * Hidden files live in Android/media/<package>/vault, which survives an uninstall.
+ * A .nomedia file keeps gallery and music apps from listing them.
+ */
 object Vault {
     private const val PREFS = "snap_vault"
     private const val FREE_TRIES = 5
@@ -56,18 +61,56 @@ object Vault {
     var unlocked by mutableStateOf(false)
         private set
 
+    /** True while an older vault is being moved to the new location. */
+    var migrating by mutableStateOf(false)
+        private set
+
     /** True while a system screen (file picker, delete confirmation) is open, so the vault stays unlocked. */
     @Volatile var suppressLock = false
 
     val items = mutableStateListOf<VaultItem>()   // newest first
 
     private lateinit var prefs: SharedPreferences
+    private lateinit var app: Context
     private val indexLock = Any()
+    private var cachedDir: File? = null
 
     fun init(context: Context) {
-        prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        hasPin = prefs.getString("hash", null) != null
-        loadIndex(context)
+        app = context.applicationContext
+        prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val dir = vaultDir(app)
+
+        // older versions kept the PIN in app preferences: copy it next to the files
+        if (!pinFile(app).exists()) {
+            val s = prefs.getString("salt", null)
+            val h = prefs.getString("hash", null)
+            if (s != null && h != null) {
+                try {
+                    writePinRaw(s, h)
+                } catch (e: Exception) {
+                    // ignore
+                }
+            }
+        }
+        hasPin = pinFile(app).exists()
+
+        // older versions kept the files in private storage: move them
+        val oldDir = File(app.filesDir, "vault")
+        val oldIndex = File(oldDir, "index.json")
+        if (oldIndex.exists() && oldDir.absolutePath != dir.absolutePath) {
+            migrating = true
+            thread(name = "vault-migrate") {
+                try {
+                    migrate(app, oldDir)
+                } catch (e: Exception) {
+                    // the old copy stays and the move is tried again next start
+                }
+                migrating = false
+            }
+        } else {
+            loadIndex(app)
+            thread(name = "vault-rescan") { rescan(app) }
+        }
     }
 
     // ---------------------------------------------------------------- PIN
@@ -77,15 +120,28 @@ object Vault {
         return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
     }
 
+    private fun writePinRaw(saltB64: String, hashB64: String) {
+        pinFile(app).writeText(JSONObject().put("salt", saltB64).put("hash", hashB64).toString())
+    }
+
+    private fun readPin(): Pair<ByteArray, ByteArray>? = try {
+        val o = JSONObject(pinFile(app).readText())
+        Pair(
+            Base64.decode(o.getString("salt"), Base64.NO_WRAP),
+            Base64.decode(o.getString("hash"), Base64.NO_WRAP)
+        )
+    } catch (e: Exception) {
+        null
+    }
+
     fun createPin(pin: String) {
         val salt = ByteArray(16)
         SecureRandom().nextBytes(salt)
-        prefs.edit()
-            .putString("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
-            .putString("hash", Base64.encodeToString(hashPin(pin, salt), Base64.NO_WRAP))
-            .putInt("fails", 0)
-            .putLong("lock_until", 0L)
-            .apply()
+        writePinRaw(
+            Base64.encodeToString(salt, Base64.NO_WRAP),
+            Base64.encodeToString(hashPin(pin, salt), Base64.NO_WRAP)
+        )
+        prefs.edit().putInt("fails", 0).putLong("lock_until", 0L).apply()
         hasPin = true
         unlocked = true
     }
@@ -102,9 +158,8 @@ object Vault {
     /** Returns true (and unlocks) if the PIN is right. */
     fun tryUnlock(pin: String): Boolean {
         if (waitSeconds() > 0) return false
-        val salt = Base64.decode(prefs.getString("salt", "") ?: "", Base64.NO_WRAP)
-        val expected = Base64.decode(prefs.getString("hash", "") ?: "", Base64.NO_WRAP)
-        if (MessageDigest.isEqual(hashPin(pin, salt), expected)) {
+        val stored = readPin() ?: return false
+        if (MessageDigest.isEqual(hashPin(pin, stored.first), stored.second)) {
             prefs.edit().putInt("fails", 0).putLong("lock_until", 0L).apply()
             unlocked = true
             return true
@@ -128,7 +183,9 @@ object Vault {
         synchronized(indexLock) {
             items.clear()
             vaultDir(context).deleteRecursively()
+            File(context.filesDir, "vault_thumbs").deleteRecursively()
         }
+        cachedDir = null
         prefs.edit().clear().apply()
         hasPin = false
         unlocked = false
@@ -136,16 +193,60 @@ object Vault {
 
     // ---------------------------------------------------------------- storage
 
-    private fun vaultDir(context: Context): File = File(context.filesDir, "vault").apply { mkdirs() }
+    /** Android/media/<package>/vault, or private storage if shared storage is not available. */
+    private fun vaultDir(context: Context): File {
+        cachedDir?.let { if (it.exists()) return it }
+        val media = try {
+            context.externalMediaDirs.firstOrNull { it != null }
+        } catch (e: Exception) {
+            null
+        }
+        val dir = if (media != null) File(media, "vault") else File(context.filesDir, "vault")
+        dir.mkdirs()
+        try {
+            File(dir, ".nomedia").createNewFile()   // hides everything below from gallery and music apps
+        } catch (e: Exception) {
+            // ignore
+        }
+        cachedDir = dir
+        return dir
+    }
 
     private fun filesDir(context: Context): File = File(vaultDir(context), "files").apply { mkdirs() }
 
     fun fileOf(context: Context, item: VaultItem): File = File(filesDir(context), item.storedName)
 
+    /** Thumbnails stay private and are rebuilt when missing. */
     fun thumbFile(context: Context, item: VaultItem): File =
-        File(File(vaultDir(context), "thumbs").apply { mkdirs() }, item.id + ".jpg")
+        File(File(context.filesDir, "vault_thumbs").apply { mkdirs() }, item.id + ".jpg")
 
     private fun indexFile(context: Context): File = File(vaultDir(context), "index.json")
+
+    private fun pinFile(context: Context): File = File(vaultDir(context), "pin.json")
+
+    private fun safeName(name: String): String {
+        val cleaned = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().trimStart('.')
+        return cleaned.ifEmpty { "file" }.take(100)
+    }
+
+    private fun withExtension(name: String, mime: String): String {
+        if (name.contains('.') || mime.isEmpty()) return name
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: return name
+        return "$name.$ext"
+    }
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var f = File(dir, name)
+        if (!f.exists()) return f
+        val base = name.substringBeforeLast('.', name)
+        val ext = name.substringAfterLast('.', "")
+        var i = 1
+        while (f.exists()) {
+            f = File(dir, if (ext.isEmpty()) "$base ($i)" else "$base ($i).$ext")
+            i++
+        }
+        return f
+    }
 
     private fun loadIndex(context: Context) {
         synchronized(indexLock) {
@@ -171,7 +272,7 @@ object Vault {
                     }
                 }
             } catch (e: Exception) {
-                // unreadable index: start empty
+                // unreadable index: start empty, rescan will pick the files up
             }
         }
     }
@@ -201,6 +302,105 @@ object Vault {
         }
     }
 
+    /** Adds files that are in the folder but missing from the list (for example after a reinstall). */
+    private fun rescan(context: Context) {
+        try {
+            val known = synchronized(indexLock) { items.map { it.storedName }.toHashSet() }
+            val files = filesDir(context).listFiles() ?: return
+            var changed = false
+            for (f in files) {
+                if (!f.isFile || f.name in known || f.name.startsWith(".")) continue
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: continue
+                val type = when {
+                    mime.startsWith("image/") -> VaultType.PHOTO
+                    mime.startsWith("video/") -> VaultType.VIDEO
+                    mime.startsWith("audio/") -> VaultType.AUDIO
+                    else -> continue
+                }
+                var duration = 0L
+                if (type != VaultType.PHOTO) {
+                    try {
+                        val r = MediaMetadataRetriever()
+                        r.setDataSource(f.absolutePath)
+                        duration = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        r.release()
+                    } catch (e: Exception) {
+                        // keep 0
+                    }
+                }
+                synchronized(indexLock) {
+                    items.add(
+                        VaultItem(UUID.randomUUID().toString(), type, f.name, f.name, f.length(), f.lastModified(), duration, mime)
+                    )
+                }
+                changed = true
+            }
+            if (changed) {
+                synchronized(indexLock) {
+                    val sorted = items.sortedByDescending { it.addedAt }
+                    items.clear()
+                    items.addAll(sorted)
+                }
+                saveIndex(context)
+            }
+        } catch (e: Exception) {
+            // best effort
+        }
+    }
+
+    /** Moves an older private-storage vault to the new folder, file by file. */
+    private fun migrate(context: Context, oldDir: File) {
+        loadIndex(context)   // whatever is already in the new place (an interrupted earlier move)
+        val oldFiles = File(oldDir, "files")
+        val dest = filesDir(context)
+        var allMoved = true
+
+        val arr = JSONArray(File(oldDir, "index.json").readText())
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val id = o.getString("id")
+            val old = File(oldFiles, o.getString("file"))
+
+            val already = synchronized(indexLock) { items.any { it.id == id } }
+            if (already) {
+                old.delete()
+                continue
+            }
+            if (!old.exists()) continue
+
+            val name = o.optString("name").ifEmpty { old.name }
+            val target = uniqueFile(dest, withExtension(safeName(name), o.optString("mime")))
+            try {
+                old.inputStream().use { src -> target.outputStream().use { out -> src.copyTo(out) } }
+            } catch (e: Exception) {
+                target.delete()
+                allMoved = false
+                continue
+            }
+            if (target.length() != old.length()) {
+                target.delete()
+                allMoved = false
+                continue
+            }
+
+            val type = try { VaultType.valueOf(o.getString("type")) } catch (e: Exception) { VaultType.PHOTO }
+            synchronized(indexLock) {
+                items.add(
+                    VaultItem(
+                        id, type, name, target.name, target.length(),
+                        o.optLong("addedAt"), o.optLong("duration"), o.optString("mime")
+                    )
+                )
+            }
+            old.delete()
+            saveIndex(context)   // after every file, so an interruption loses nothing
+        }
+        saveIndex(context)
+        if (allMoved) oldDir.deleteRecursively()
+    }
+
+    // ---------------------------------------------------------------- adding, removing, restoring
+
     /** Copies one picked file into the vault. Returns null if it could not be read. */
     suspend fun importUri(context: Context, uri: Uri, fallback: VaultType): VaultItem? =
         withContext(Dispatchers.IO) {
@@ -220,11 +420,7 @@ object Vault {
                 else -> fallback
             }
 
-            val id = UUID.randomUUID().toString()
-            val ext = name.substringAfterLast('.', "").lowercase().takeIf { it.length in 1..5 } ?: "bin"
-            val storedName = "$id.$ext"
-            val dest = File(filesDir(context), storedName)
-
+            val dest = uniqueFile(filesDir(context), withExtension(safeName(name), mime))
             try {
                 val input = resolver.openInputStream(uri) ?: return@withContext null
                 input.use { src -> dest.outputStream().use { out -> src.copyTo(out) } }
@@ -245,7 +441,10 @@ object Vault {
                 }
             }
 
-            val item = VaultItem(id, type, name, storedName, dest.length(), System.currentTimeMillis(), duration, mime)
+            val item = VaultItem(
+                UUID.randomUUID().toString(), type, name, dest.name,
+                dest.length(), System.currentTimeMillis(), duration, mime
+            )
             synchronized(indexLock) { items.add(0, item) }
             saveIndex(context)
             item
@@ -325,7 +524,7 @@ object Vault {
     }
 }
 
-/** Thumbnails and full-size images, decoded from the private files. */
+/** Thumbnails and full-size images, decoded from the vault files. */
 object VaultImages {
     private val cache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
